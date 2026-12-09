@@ -66,13 +66,24 @@ function isEmbeddableImage(buf) {
 }
 
 /**
+ * Resolve a local image reference like a browser would: percent-escapes
+ * (`my%20image.png`) are decoded, and relative paths are taken from the
+ * markdown file's folder.
+ */
+function localImagePath(href, mdDir) {
+  let p = href.replace(/^file:\/\//, '').replace(/[?#].*$/, '');
+  try { p = decodeURIComponent(p); } catch { /* stray '%' in a file name: keep it literal */ }
+  return path.resolve(mdDir || '.', p);
+}
+
+/**
  * Load a single image to a Buffer, or null on any failure. Never throws.
- * Remote: fetch with timeout + size cap. Local: read relative to the md file.
+ * Remote and data: URIs: fetch with timeout + size cap. Local: read from disk.
  */
 async function fetchImage(href, mdDir) {
   try {
     let buf;
-    if (/^https?:\/\//i.test(href)) {
+    if (/^(?:https?:\/\/|data:)/i.test(href)) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), IMG_TIMEOUT_MS);
       try {
@@ -83,9 +94,7 @@ async function fetchImage(href, mdDir) {
         clearTimeout(timer);
       }
     } else {
-      const clean = href.replace(/^file:\/\//, '').replace(/[?#].*$/, '');
-      const resolved = path.isAbsolute(clean) ? clean : path.resolve(mdDir || '.', clean);
-      buf = await fs.promises.readFile(resolved);
+      buf = await fs.promises.readFile(localImagePath(href, mdDir));
     }
     if (!buf || buf.length === 0 || buf.length > IMG_MAX_BYTES) return null;
     if (!isEmbeddableImage(buf)) return null;
@@ -117,6 +126,53 @@ async function loadImages(tokens, mdDir) {
   return cache;
 }
 
+// --- HTML <img> tags ---------------------------------------------------------
+const IMG_TAG = /<img\b[^>]*>/gi;
+
+/** Read one attribute value (double-, single- or unquoted) from an HTML tag. */
+function htmlAttr(tag, name) {
+  const m = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, 'i').exec(tag);
+  return m ? decodeEntities(m[1] ?? m[2] ?? m[3]) : '';
+}
+
+/** One marked image token per `<img src>` in an HTML snippet, in order. */
+function htmlImageTokens(html) {
+  return (html.match(IMG_TAG) || [])
+    .map(tag => ({ type: 'image', raw: tag, href: htmlAttr(tag, 'src'), text: htmlAttr(tag, 'alt') }))
+    .filter(t => t.href);
+}
+
+const isTagsOnly = (html) => !html.replace(/<!--[\s\S]*?-->|<[^>]*>/g, '').trim();
+
+/**
+ * Rewrite HTML <img> tags as image tokens so they embed like `![alt](src)`.
+ * A block made only of tags (`<img …>`, `<p align="center"><img …></p>`,
+ * `<a href="…"><img …></a>`) becomes a paragraph of images, and an `<img>`
+ * inside text becomes an inline image. Other HTML is left untouched.
+ */
+function convertHtmlImages(tokens) {
+  if (!Array.isArray(tokens)) return;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.type === 'html' && !t.block) {
+      const [image] = htmlImageTokens(t.raw); // inline HTML tokens hold a single tag
+      if (image) tokens[i] = image;
+      continue;
+    }
+    if (['paragraph', 'text', 'html'].includes(t.type) && isTagsOnly(t.raw)) {
+      const images = htmlImageTokens(t.raw);
+      if (images.length) {
+        tokens[i] = { type: 'paragraph', raw: t.raw, text: '', tokens: images };
+        continue;
+      }
+    }
+    convertHtmlImages(t.tokens);
+    convertHtmlImages(t.items);
+    convertHtmlImages(t.header);
+    if (Array.isArray(t.rows)) t.rows.forEach(convertHtmlImages);
+  }
+}
+
 /** Draw an embedded image as a centered block, preserving aspect ratio.
  *  Returns true on success, false if PDFKit rejects the image (caller falls back). */
 function drawImageBlock(doc, buf, x, width) {
@@ -125,17 +181,24 @@ function drawImageBlock(doc, buf, x, width) {
   try {
     const img = doc.openImage(buf);
     if (img && img.width && img.height) {
-      const scale = Math.min(width / img.width, maxH / img.height, 1);
-      drawW = img.width * scale;
-      drawH = img.height * scale;
+      // EXIF orientations 5–8 (e.g. portrait phone photos) are stored sideways and
+      // PDFKit rotates them when drawing, so size the box for the upright image.
+      const [imgW, imgH] = img.orientation > 4 ? [img.height, img.width] : [img.width, img.height];
+      const scale = Math.min(width / imgW, maxH / imgH, 1);
+      drawW = imgW * scale;
+      drawH = imgH * scale;
     }
   } catch {
     return false;
   }
 
   const prevY = doc.y;
-  doc.moveDown(0.2);
-  if (doc.y + drawH > RM_HEIGHT_PT - MARGIN) doc.addPage();
+  // At the top of a page the image always fits (drawH <= maxH). Skip the gap there,
+  // or a full-height image would push itself onto a new page and leave this one blank.
+  if (doc.y > MARGIN) {
+    doc.moveDown(0.2);
+    if (doc.y + drawH > RM_HEIGHT_PT - MARGIN) doc.addPage();
+  }
   const y = doc.y;
   const drawX = x + Math.max(0, (width - drawW) / 2);
   try {
@@ -160,7 +223,7 @@ const LINE_GAP = 4;
  *  markdown (so images render as alt text, not `![...](...)`). */
 function cellText(cell) {
   if (cell.tokens && cell.tokens.length) {
-    return inlineText(cell.tokens.map(t => t.text || t.raw || '').join(''));
+    return inlineText(cell.tokens.map(t => (t.type === 'image' ? t.text : t.text || t.raw) || '').join(''));
   }
   return inlineText(cell.text || '');
 }
@@ -197,7 +260,7 @@ function renderTokens(doc, tokens, opts = {}) {
         break;
       }
       case 'code': {
-        doc.moveDown(0.3);
+        if (doc.y > MARGIN) doc.moveDown(0.3);
         const codeText = decodeEntities(token.text);
         const codeBoxW = RM_WIDTH_PT - 2 * CODE_MARGIN - indent;
         const codePad = 4;
@@ -214,19 +277,33 @@ function renderTokens(doc, tokens, opts = {}) {
           doc.fontSize(fontSize);
         }
 
-        const textH = doc.heightOfString(codeText, { width: codeW, lineGap: 2 });
-        const boxH = textH + 12;
-        // Page break if needed
-        if (doc.y + boxH > RM_HEIGHT_PT - MARGIN) doc.addPage();
-        const boxY = doc.y;
-        doc.save()
-           .roundedRect(CODE_MARGIN + indent, boxY, codeBoxW, boxH, 3)
-           .fill('#f0f0f0')
-           .restore();
-        doc.fill('#000').text(codeText, codeX, boxY + 6, {
-          width: codeW, lineGap: 2,
-        });
-        doc.y = boxY + boxH + 4;
+        // A block that fits on a page is kept whole (moved to the next page if needed).
+        // A longer one starts right here and is split into per-page pieces, each with
+        // its own background, instead of overflowing the page.
+        const bottom = RM_HEIGHT_PT - MARGIN;
+        const lineHs = lines.map(l => doc.heightOfString(l || ' ', { width: codeW, lineGap: 2 }));
+        const boxH = lineHs.reduce((a, b) => a + b, 0) + 12;
+        if (doc.y + boxH > bottom && boxH <= bottom - MARGIN) doc.addPage();
+        for (let i = 0; i < lines.length;) {
+          if (doc.y + lineHs[i] + 12 > bottom) doc.addPage();
+          const boxY = doc.y;
+          let n = 1, h = lineHs[i];
+          while (i + n < lines.length && boxY + h + lineHs[i + n] + 12 <= bottom) h += lineHs[i + n++];
+          doc.save()
+             .roundedRect(CODE_MARGIN + indent, boxY, codeBoxW, h + 12, 3)
+             .fill('#f0f0f0')
+             .restore();
+          // One text call per line: the mono font gives '\n' a full character width,
+          // so a line that just fits would wrap its last word if drawn as a block.
+          doc.fill('#000');
+          let y = boxY + 6;
+          for (let k = i; k < i + n; k++) {
+            if (lines[k]) doc.text(lines[k], codeX, y, { width: codeW, lineGap: 2 });
+            y += lineHs[k];
+          }
+          doc.y = boxY + h + 12 + 4;
+          i += n;
+        }
         doc.moveDown(0.3);
         break;
       }
@@ -254,10 +331,14 @@ function renderTokens(doc, tokens, opts = {}) {
           const bulletX = MARGIN + indent;
           const itemIndent = indent + bulletW;
           const itemWidth = RM_WIDTH_PT - 2 * MARGIN - itemIndent;
-          const bulletY = doc.y;
 
           // Draw bullet separately (no continued) so it doesn't constrain text width
           doc.font(token.ordered ? FONTS.bold : FONTS.regular).fontSize(BODY_SIZE);
+          // Same test PDFKit uses before drawing a line. Breaking the page here keeps the
+          // bullet with its text; if PDFKit broke it while drawing the bullet, resetting
+          // to bulletY below would push the text onto yet another page.
+          if (doc.y + doc.currentLineHeight(true) > doc.page.maxY()) doc.addPage();
+          const bulletY = doc.y;
           doc.text(bullet, bulletX, bulletY, { width: bulletW, lineGap: LINE_GAP });
 
           // Reset Y so item text aligns with the bullet
@@ -369,7 +450,11 @@ function renderInline(doc, tokens, width, indent) {
   for (let i = 0; i < parts.length; i++) {
     let part = parts[i];
     if (part.block) {
-      if (drawImageBlock(doc, part.block, x, width)) { startRun = true; continue; }
+      if (drawImageBlock(doc, part.block, x, width)) {
+        doc._embeddedImages?.add(part.href);
+        startRun = true;
+        continue;
+      }
       // PDFKit rejected the image — degrade to alt text / link.
       part = { text: part.alt || part.href, font: part.font, size: part.size, link: part.href };
     }
@@ -427,20 +512,25 @@ function flattenInline(tokens, parentFont) {
 }
 
 /**
- * Convert markdown string to a PDF Buffer.
+ * Convert a markdown string to PDF.
  * Pure JS — uses marked for parsing, PDFKit for PDF generation.
+ * Resolves to { pdf: Buffer, skippedImages: string[] }, where skippedImages are
+ * the image references that could not be embedded.
  */
 async function markdownToPdf(markdownSrc, mdDir) {
   const tokens = marked.lexer(markdownSrc);
+  convertHtmlImages(tokens);
   const imageCache = await loadImages(tokens, mdDir);
+  const embedded = new Set();
 
-  return new Promise((resolve, reject) => {
+  const pdf = await new Promise((resolve, reject) => {
     const doc = new PDFDocument({
       size: [RM_WIDTH_PT, RM_HEIGHT_PT],
       margins: { top: MARGIN, bottom: MARGIN, left: MARGIN, right: MARGIN },
       bufferPages: true,
     });
     doc._imageCache = imageCache;
+    doc._embeddedImages = embedded;
 
     doc.registerFont('DejaVuMono', MONO_REGULAR);
     doc.registerFont('DejaVuMono-Bold', MONO_BOLD);
@@ -453,6 +543,9 @@ async function markdownToPdf(markdownSrc, mdDir) {
     renderTokens(doc, tokens);
     doc.end();
   });
+
+  const skippedImages = [...collectImageHrefs(tokens)].filter(href => !embedded.has(href));
+  return { pdf, skippedImages };
 }
 
 function buildMetadata(visibleName, parent) {
@@ -494,10 +587,11 @@ function buildContent(fileSize) {
 /**
  * Convert a markdown file to PDF and upload to the reMarkable.
  * Pure JS conversion (marked + pdfkit), streamed to device via SFTP.
+ * Resolves to { id, visibleName, skippedImages }.
  */
 async function uploadMarkdown(conn, sftp, mdFilePath, visibleName, parent) {
   const src = fs.readFileSync(mdFilePath, 'utf-8');
-  const pdfBuffer = await markdownToPdf(src, path.dirname(mdFilePath));
+  const { pdf: pdfBuffer, skippedImages } = await markdownToPdf(src, path.dirname(mdFilePath));
 
   const id = crypto.randomUUID();
   const remotePdf      = `${REMOTE_PATH}/${id}.pdf`;
@@ -515,7 +609,7 @@ async function uploadMarkdown(conn, sftp, mdFilePath, visibleName, parent) {
     throw new Error(`Failed to upload "${visibleName}": ${err.message}`);
   }
 
-  return { id, visibleName };
+  return { id, visibleName, skippedImages };
 }
 
 module.exports = { uploadMarkdown, markdownToPdf };
