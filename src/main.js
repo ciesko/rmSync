@@ -289,9 +289,18 @@ ipcMain.handle('upload-pdfs', async (_, filePaths, parentId) => {
       await pdfUpload.restartXochitl(conn);
     }
 
-    const msg = errors.length
+    let msg = errors.length
       ? `Uploaded ${results.length}, failed ${errors.length}: ${errors.join(', ')}`
       : `Uploaded ${results.length} file${results.length !== 1 ? 's' : ''}`;
+
+    // Markdown images that couldn't be embedded (unsupported format, missing file…)
+    // show as alt text in the PDF; say so instead of failing silently.
+    const skipped = results.flatMap(r => r.skippedImages || []);
+    if (skipped.length) {
+      const names = skipped.map(h => (/^data:/i.test(h) ? 'data: URI' : path.basename(h.replace(/[?#].*$/, ''))));
+      msg += ` · ${skipped.length} image${skipped.length !== 1 ? 's' : ''} not embedded: `
+        + names.slice(0, 3).join(', ') + (names.length > 3 ? ', …' : '');
+    }
 
     win?.webContents.send('sync-progress', { phase: 'done', message: msg, error: errors.length > 0 });
     return results;
